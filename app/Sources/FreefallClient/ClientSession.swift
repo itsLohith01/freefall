@@ -123,6 +123,8 @@ public final class ClientSession {
     /// Live voice playback, copied from `config` so turning spoken replies off
     /// in Settings silences the session that is already open.
     public var speakLive: Bool { didSet { if oldValue, !speakLive { voice.flush() } } }
+    /// When true (or in Live mode), high-risk confirms use a 5 s proceed-unless-cancelled countdown.
+    public var handsFree = false
     public var events = SessionEvents()
     public let clock = SessionClock()
     public let executor: Executor
@@ -251,10 +253,26 @@ public final class ClientSession {
     /// Silence now (talk shortcut, Esc). Queued lines are dropped too.
     public func stopSpeaking() { speaker?.stop() }
 
+    /// True while queued/running actions or planning are active, or live voice is playing.
+    public var isSpeakingOrActing: Bool {
+        voice.isPlaying || busy || inFlight != nil || !queue.isEmpty || planning
+    }
+
+    /// Barge-in when the user starts speaking in hands-free mode: silence TTS
+    /// and live voice, and interrupt pending UI actions or planning.
+    public func bargeIn() {
+        stopSpeaking()
+        voice.flush()
+        if busy || inFlight != nil || !queue.isEmpty || planning {
+            halt(nack: .userInput)
+        }
+    }
+
     /// One Esc: stop talking and wipe the drawings (the brain hears it).
     /// Esc twice still stops everything.
     func escapePressed() {
         stopSpeaking()
+        overlay?.model.answerConfirm(false, source: .key)
         overlay?.model.clearInk()
         overlay?.drawing.store.clear(byUser: true)
     }
@@ -402,6 +420,12 @@ public final class ClientSession {
             DispatchQueue.main.async {
                 self?.noteScreenFrame()
                 self?.sendFrame(f)
+            }
+        }
+        c.onUnchanged = { [weak self] hb in
+            DispatchQueue.main.async {
+                self?.noteScreenFrame()
+                self?.sendUnchangedFrame(hb)
             }
         }
         c.seq = max(c.seq, lastFrameSeq)
@@ -715,6 +739,14 @@ public final class ClientSession {
         refreshElements(seq: f.seq, mapping: f.mapping)
     }
 
+    /// Lightweight unchanged heartbeat: timestamp/seq control message, no JPEG payload.
+    func sendUnchangedFrame(_ hb: FrameHeartbeat) {
+        guard connection.isOpen, mayTalk else { return }
+        lastFrameSeq = max(lastFrameSeq, hb.seq)
+        send(EventType.mediaFrameMeta, hb.meta)
+        history.record(seq: hb.seq, ts: hb.ts, changedRect: [])
+    }
+
     // MARK: element tables (ax.elements)
 
     var tables = ElementTableStore<AXNode>()
@@ -1002,6 +1034,13 @@ public final class ClientSession {
     }
 
     /// The global point a `computer.safety.started` target names, or nil.
+    static func isClickOrDrag(_ command: Command) -> Bool {
+        switch command {
+        case .click, .double, .drag, .pressElement: return true
+        default: return false
+        }
+    }
+
     static func previewPoint(_ s: SafetyEvent, mapping: Mapping?) -> CGPoint? {
         guard let t = s.target, let m = mapping, t.x.isFinite, t.y.isFinite else { return nil }
         let g = m.toGlobal(t.x, t.y)
@@ -1018,8 +1057,11 @@ public final class ClientSession {
 
     func confirm(_ r: ConfirmRequest) {
         if let o = overlay {
+            let autoProceed = handsFree || live != nil
+            let limit = autoProceed ? BuddyModel.handsFreeConfirmSeconds : confirmCountdown
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
-                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
+                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: limit),
+                                   autoProceedOnTimeout: autoProceed)
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
@@ -1268,10 +1310,16 @@ public final class ClientSession {
             finish(cmd, out)
             return
         }
-        // The action runs now; the Drop flies to the target alongside it.
-        if let pt = command.point, let m = mapping, let o = overlay, config.flyToTargets {
+        // The action runs now; show target ring (and fly the Drop alongside it).
+        if let pt = command.point, let m = mapping, let o = overlay {
             let g = m.toGlobal(Double(pt.x), Double(pt.y))
-            o.model.fly(to: CGPoint(x: g.x, y: g.y))
+            let target = CGPoint(x: g.x, y: g.y)
+            if Self.isClickOrDrag(command) {
+                o.model.showTargetRing(at: target)
+            }
+            if config.flyToTargets {
+                o.model.fly(to: target)
+            }
         }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
@@ -1295,8 +1343,16 @@ public final class ClientSession {
             return
         }
         let mapping = latest
-        if let o = overlay, let c = entry.snapshot.center, config.flyToTargets, !command.isShow {
-            o.model.fly(to: CGPoint(x: c.x, y: c.y))
+        if let o = overlay, let c = entry.snapshot.center, !command.isShow {
+            let target = CGPoint(x: c.x, y: c.y)
+            if Self.isClickOrDrag(command) {
+                let f = entry.snapshot.frame
+                let box: CGRect? = f.count == 4 ? CGRect(x: f[0], y: f[1], width: f[2], height: f[3]) : nil
+                o.model.showTargetRing(at: target, axBox: box)
+            }
+            if config.flyToTargets {
+                o.model.fly(to: target)
+            }
         }
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.

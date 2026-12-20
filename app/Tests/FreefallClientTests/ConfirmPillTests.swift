@@ -71,6 +71,45 @@ import FreefallCore
         #expect(b.log.isEmpty)
     }
 
+    @Test func handsFreeTimeoutProceedsWhilePTTTimeoutDenies() {
+        let m = BuddyModel()
+        let b = Box()
+        m.clock = { b.t }
+        m.injectedReason = { b.injected }
+        m.onConfirm = { id, ok in b.answers.append((id, ok)) }
+        m.onLog = { b.log.append($0) }
+
+        // Default PTT: 10s fail-closed deny on timeout.
+        m.requestConfirm(id: "ptt", summary: "Press Send", countdown: 10, autoProceedOnTimeout: false)
+        b.t = 111
+        #expect(m.confirm?.remaining(at: b.t) == 0)
+        m.answerConfirm(false)
+        #expect(b.answers.count == 1 && b.answers[0] == ("ptt", false))
+
+        // Hands-free / Live: 5s proceed-unless-cancelled.
+        b.answers.removeAll()
+        b.log.removeAll()
+        b.t = 200
+        m.requestConfirm(id: "hf", summary: "Delete draft", countdown: BuddyModel.handsFreeConfirmSeconds, autoProceedOnTimeout: true)
+        #expect(m.confirm?.total == 5)
+        b.t = 205.1
+        #expect(m.confirm?.remaining(at: b.t) == 0)
+        m.timeoutProceedConfirm()
+        #expect(m.confirm == nil)
+        #expect(b.answers.count == 1 && b.answers[0] == ("hf", true))
+        #expect(b.log == ["confirmation hf auto-proceeded after countdown (hands-free timeout)"])
+
+        // Cancelled before expiry: never proceeds.
+        b.answers.removeAll()
+        b.t = 300
+        m.requestConfirm(id: "hf-cancel", summary: "Delete draft", countdown: BuddyModel.handsFreeConfirmSeconds, autoProceedOnTimeout: true)
+        b.t = 302
+        m.answerConfirm(false, source: .key)
+        b.t = 306
+        m.timeoutProceedConfirm()
+        #expect(b.answers.count == 1 && b.answers[0] == ("hf-cancel", false))
+    }
+
     /// Return still on its way from the agent's typed line must not press Now:
     /// the pill has Esc for Cancel and no default action. (Read from the
     /// source: SwiftUI does not expose a view's shortcuts.)

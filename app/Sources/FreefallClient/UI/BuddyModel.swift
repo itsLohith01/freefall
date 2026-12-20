@@ -56,6 +56,7 @@ public final class BuddyModel: ObservableObject {
         public var summary: String
         public var total: Double
         public var start: Double
+        public var autoProceedOnTimeout = false
         public var pausedFor: Double = 0
         public var hoverStart: Double?
         public func remaining(at time: Double) -> Double {
@@ -102,6 +103,26 @@ public final class BuddyModel: ObservableObject {
     @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
         didSet {}
     }
+
+    /// Status badge labels shown on the existing click-through overlay.
+    public enum StatusBadge: String, CaseIterable, Equatable, Sendable {
+        case listening = "Listening"
+        case thinking = "Thinking"
+        case acting = "Acting"
+        case paused = "Paused"
+
+        public static func from(_ state: BuddyState) -> StatusBadge? {
+            switch state {
+            case .listening: return .listening
+            case .thinking: return .thinking
+            case .working: return .acting
+            case .paused, .waiting: return .paused
+            case .idle, .error, .done: return nil
+            }
+        }
+    }
+
+    public var statusBadge: StatusBadge? { StatusBadge.from(state) }
 
     public var followPointer = true
     /// Global frame of the visible pill (for click routing), set by the view.
@@ -189,10 +210,30 @@ public final class BuddyModel: ObservableObject {
         return injected
     }
 
-    public func requestConfirm(id: String, summary: String, countdown: Double) {
-        confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock())
+    /// Default countdown for hands-free/Live high-risk confirmations (proceeds on timeout unless cancelled).
+    public static let handsFreeConfirmSeconds = 5.0
+
+    public func requestConfirm(id: String, summary: String, countdown: Double, autoProceedOnTimeout: Bool = false) {
+        confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock(),
+                          autoProceedOnTimeout: autoProceedOnTimeout)
         set(state: .waiting, text: "Waiting for you")
-        Announcer.shared.announce("Freefall wants to \(summary.lowercased()) in \(Int(countdown)) seconds", high: true)
+        let cue = autoProceedOnTimeout
+            ? "Freefall will \(summary.lowercased()) in \(Int(countdown)) seconds unless you cancel"
+            : "Freefall wants to \(summary.lowercased()) in \(Int(countdown)) seconds"
+        Announcer.shared.announce(cue, high: true)
+    }
+
+    /// Proceed after a hands-free/Live countdown expires without cancel, Esc, or "stop".
+    func timeoutProceedConfirm() {
+        guard let c = confirm, c.autoProceedOnTimeout else { return }
+        if let why = injectedReason() {
+            onLog?("confirmation \(c.id): auto-proceed ignored: \(why)")
+            return
+        }
+        onLog?("confirmation \(c.id) auto-proceeded after countdown (hands-free timeout)")
+        confirm = nil
+        onConfirm?(c.id, true)
+        set(state: .working)
     }
 
     /// A "no" always counts. A "yes" counts only from the user: never in the
@@ -225,6 +266,17 @@ public final class BuddyModel: ObservableObject {
     public func draw(_ i: Ink) {
         ink.append(i)
         if ink.count > 24 { ink.removeFirst(ink.count - 24) }
+    }
+
+    /// Draw a click-through target ring at an action point (and an AX bounding
+    /// box when the command carries one) on the existing overlay window.
+    public func showTargetRing(at point: CGPoint, axBox: CGRect? = nil, radius: CGFloat = 14, duration: Double = 0.65) {
+        let until = clock() + duration
+        if let box = axBox, !box.isNull, !box.isEmpty {
+            draw(Ink(shape: "rect", rect: box, color: Theme.Palette.sky, until: until, fade: 0.35))
+        }
+        let ring = CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)
+        draw(Ink(shape: "circle", rect: ring, color: Theme.Palette.canopy, until: until, fade: 0.35))
     }
 
     /// `clear`, and Esc: every drawing goes at once.
@@ -386,7 +438,13 @@ public final class BuddyModel: ObservableObject {
         }
         if let r = stateReset, t > r { stateReset = nil; set(state: .idle, text: "") }
         if let b = bubble, b.expired(at: t) { bubble = nil }
-        if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
+        if let c = confirm, c.remaining(at: t) <= 0 {
+            if c.autoProceedOnTimeout {
+                timeoutProceedConfirm()
+            } else {
+                answerConfirm(false)  // default PTT: time-out means no
+            }
+        }
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }

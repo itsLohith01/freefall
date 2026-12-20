@@ -262,3 +262,162 @@ public struct MicrophoneAudioWatch: Equatable, Sendable {
         return true
     }
 }
+
+/// Local energy VAD with adaptive noise floor, pre-roll, hangover, and steady
+/// noise escape. Mirrors `src/freefall/audio/vad.py` so silence is gated on
+/// the Mac before any audio is sent to the brain or model provider.
+public struct EnergyVAD: Sendable {
+    public enum Event: Equatable, Sendable {
+        case start(preRoll: Data)
+        case speech(Data)
+        case end
+    }
+
+    public let sampleRate: Int
+    public let marginDb: Double
+    public let minDb: Double
+    public let startMs: Int
+    public let hangoverMs: Int
+    public let noiseEscapeMs: Int
+    public let noiseEscapeDb: Double
+    public let noiseSteadyDb: Double
+    public let maxUtteranceSeconds: Double
+    public private(set) var noiseDb: Double
+    public private(set) var isActive = false
+
+    private var voicedSamples = 0
+    private var silentSamples = 0
+    private var steadySamples = 0
+    private var steadyLo = 0.0
+    private var steadyHi = 0.0
+    private var peakDb = -120.0
+    private var utteranceSamples = 0
+    private var preRoll: [Data] = []
+    private let maxPreRollChunks = 10
+
+    public init(
+        sampleRate: Int = 24_000,
+        marginDb: Double = 12.0,
+        minDb: Double = -45.0,
+        startMs: Int = 90,
+        hangoverMs: Int = 500,
+        noiseEscapeMs: Int = 750,
+        noiseEscapeDb: Double = 10.0,
+        noiseSteadyDb: Double = 6.0,
+        maxUtteranceSeconds: Double = 20.0,
+        noiseDb: Double = -60.0
+    ) {
+        self.sampleRate = sampleRate
+        self.marginDb = marginDb
+        self.minDb = minDb
+        self.startMs = startMs
+        self.hangoverMs = hangoverMs
+        self.noiseEscapeMs = noiseEscapeMs
+        self.noiseEscapeDb = noiseEscapeDb
+        self.noiseSteadyDb = noiseSteadyDb
+        self.maxUtteranceSeconds = maxUtteranceSeconds
+        self.noiseDb = noiseDb
+    }
+
+    public static func rmsDbfs(_ pcm: Data) -> Double {
+        let count = pcm.count / 2
+        guard count > 0 else { return -120.0 }
+        var sum = 0.0
+        pcm.withUnsafeBytes { raw in
+            for i in 0..<count {
+                let lo = UInt16(raw[i * 2])
+                let hi = UInt16(raw[i * 2 + 1])
+                let sample = Int16(bitPattern: lo | (hi << 8))
+                let d = Double(sample)
+                sum += d * d
+            }
+        }
+        let mean = sum / Double(count)
+        guard mean > 0 else { return -120.0 }
+        return 20.0 * log10(mean.squareRoot() / 32768.0)
+    }
+
+    public mutating func feed(_ pcm: Data) -> [Event] {
+        let samples = pcm.count / 2
+        guard samples > 0 else { return [] }
+        let db = Self.rmsDbfs(pcm)
+        let voiced = db > max(minDb, noiseDb + marginDb)
+        if !voiced && !isActive {
+            noiseDb = 0.95 * noiseDb + 0.05 * db
+        }
+        var out: [Event] = []
+        if !isActive {
+            preRoll.append(pcm)
+            if preRoll.count > maxPreRollChunks { preRoll.removeFirst(preRoll.count - maxPreRollChunks) }
+            voicedSamples = voiced ? voicedSamples + samples : 0
+            peakDb = voiced ? max(peakDb, db) : -120.0
+            if voicedSamples * 1000 >= startMs * sampleRate {
+                isActive = true
+                silentSamples = 0
+                steadySamples = 0
+                var buf = Data()
+                for c in preRoll { buf.append(c) }
+                utteranceSamples = buf.count / 2
+                preRoll.removeAll(keepingCapacity: true)
+                out.append(.start(preRoll: buf))
+            }
+            return out
+        }
+
+        utteranceSamples += samples
+        if voiced { peakDb = max(peakDb, db) }
+        silentSamples = voiced ? 0 : silentSamples + samples
+        trackSteady(db: db, voiced: voiced, samples: samples)
+        out.append(.speech(pcm))
+
+        let escaped = noiseEscapeMs > 0 && steadySamples * 1000 >= noiseEscapeMs * sampleRate
+        if escaped {
+            noiseDb = max(noiseDb, steadyHi)
+        }
+        if silentSamples * 1000 >= hangoverMs * sampleRate
+            || escaped
+            || Double(utteranceSamples) / Double(sampleRate) >= maxUtteranceSeconds
+        {
+            out.append(.end)
+            isActive = false
+            voicedSamples = 0
+            silentSamples = 0
+            steadySamples = 0
+            peakDb = -120.0
+            utteranceSamples = 0
+            preRoll.removeAll(keepingCapacity: true)
+        }
+        return out
+    }
+
+    public mutating func reset() {
+        isActive = false
+        voicedSamples = 0
+        silentSamples = 0
+        steadySamples = 0
+        steadyLo = 0.0
+        steadyHi = 0.0
+        peakDb = -120.0
+        utteranceSamples = 0
+        preRoll.removeAll(keepingCapacity: true)
+    }
+
+    private mutating func trackSteady(db: Double, voiced: Bool, samples: Int) {
+        guard voiced else { return }
+        if db > peakDb - noiseEscapeDb {
+            steadySamples = 0
+            return
+        }
+        let lo = min(steadyLo, db)
+        let hi = max(steadyHi, db)
+        if steadySamples > 0 && hi - lo <= noiseSteadyDb {
+            steadyLo = lo
+            steadyHi = hi
+            steadySamples += samples
+        } else {
+            steadyLo = db
+            steadyHi = db
+            steadySamples = samples
+        }
+    }
+}

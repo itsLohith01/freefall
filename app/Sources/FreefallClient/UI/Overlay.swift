@@ -73,6 +73,13 @@ struct OverlayRootView: View {
         ZStack(alignment: .topLeading) {
             Color.clear
             if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
+            if let badge = model.statusBadge {
+                StatusBadgeView(badge: badge)
+                    .padding(.top, 14)
+                    .padding(.trailing, 18)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .allowsHitTesting(false)
+            }
             if !pose.trail.isEmpty && !Theme.Motion.reduce {
                 Canvas { ctx, _ in
                     for d in pose.trail {
@@ -124,6 +131,32 @@ struct OverlayRootView: View {
             model.pillRect = r.isNull ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
         }
         .accessibilityHidden(model.confirm == nil)
+    }
+}
+
+/// Compact status badge drawn on the existing click-through overlay window.
+struct StatusBadgeView: View {
+    let badge: BuddyModel.StatusBadge
+
+    private var dotColor: Color {
+        switch badge {
+        case .paused: return Theme.Palette.hold
+        default: return Theme.Palette.canopy
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(dotColor).frame(width: 6, height: 6)
+            Text(badge.rawValue)
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Palette.ink)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+        .floatingSurface(Capsule(), material: .ultraThinMaterial)
+        .fixedSize()
+        .accessibilityHidden(true)
     }
 }
 

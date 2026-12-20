@@ -34,6 +34,7 @@ not start with a verb are ignored (kept in `LineParser.prose`).
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Union
@@ -626,9 +627,93 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     return out
 
 
+JSON_BATCH_ACTIONS = {"click", "type", "key", "scroll", "move"}
+
+
+def json_action_to_line(item: Any, *, elements: Any = None) -> str | None:
+    """Convert one JSON action primitive dict to a canonical Freefall line.
+
+    Supports `click`, `type`, `key`, `scroll`, and `move`. When `target` is
+    provided and `elements` has a matching named element, resolves to its `#N`
+    AX element reference before falling back to vision coordinates (`x`, `y`).
+    """
+    if not isinstance(item, dict):
+        return None
+    action = str(item.get("action") or item.get("verb") or item.get("op") or item.get("type") or "").strip().lower()
+    if action in {"press", "hotkey", "keypress"}:
+        action = "key"
+    if action not in JSON_BATCH_ACTIONS:
+        return None
+
+    def _resolve_target() -> int | None:
+        el_id = item.get("element")
+        if type(el_id) is int and 1 <= el_id <= MAX_ELEMENT_ID:
+            return el_id
+        target = item.get("target") or item.get("name")
+        if isinstance(target, str) and elements is not None and hasattr(elements, "resolve_name"):
+            hit = elements.resolve_name(target)
+            if hit is not None:
+                return hit[0]
+        return None
+
+    if action == "click":
+        n = _resolve_target()
+        if n is not None:
+            return f"click #{n}"
+        x, y = item.get("x"), item.get("y")
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)) and not isinstance(x, bool) and not isinstance(y, bool):
+            btn = str(item.get("button") or "").lower()
+            tail = f" {btn}" if btn in {"left", "right", "middle"} else ""
+            cnt = item.get("count")
+            if type(cnt) is int and cnt > 1:
+                tail += f" x{cnt}"
+            return f"click {round(x)} {round(y)}{tail}"
+        return None
+
+    if action == "move":
+        n = _resolve_target()
+        if n is not None and elements is not None and hasattr(elements, "frame_center"):
+            pt = elements.frame_center(n)
+            if pt is not None:
+                return f"move {pt[0]} {pt[1]}"
+        x, y = item.get("x"), item.get("y")
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)) and not isinstance(x, bool) and not isinstance(y, bool):
+            return f"move {round(x)} {round(y)}"
+        return None
+
+    if action == "scroll":
+        x, y = item.get("x"), item.get("y")
+        dx, dy = item.get("dx", 0), item.get("dy", 0)
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (x, y, dx, dy)):
+            return f"scroll {round(x)} {round(y)} {round(dx)} {round(dy)}"
+        return None
+
+    if action == "type":
+        text = item.get("text")
+        if not isinstance(text, str):
+            return None
+        n = _resolve_target()
+        if n is not None:
+            return f"type #{n} {quote(text)}"
+        return f"type {quote(text)}"
+
+    if action == "key":
+        key = item.get("key") or item.get("keys") or item.get("combo")
+        if isinstance(key, list):
+            key = "+".join(str(k) for k in key)
+        if isinstance(key, str) and key.strip():
+            return f"press {key.strip()}"
+        return None
+
+    return None
+
+
 @dataclass
 class LineParser:
     """Feed streamed text; get complete, validated commands back immediately.
+
+    Accepts both one-command-per-line text and a JSON array of action
+    primitives (`click`, `type`, `key`, `scroll`, `move`).
 
     `width`/`height` are the frame's pixel size. With `space="norm1000"` the
     model's numbers are read on a 0-1000 grid and converted to that size.
@@ -642,6 +727,7 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    _json_buf: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -661,17 +747,66 @@ class LineParser:
 
     def flush(self) -> list[Parsed]:
         line, self.buffer = self.buffer, ""
-        return self._line(line) if line.strip() else []
+        out = self._line(line) if line.strip() else []
+        if self._json_buf is not None:
+            raw = self._json_buf
+            self._json_buf = None
+            out.extend(self._parse_json_batch(raw))
+        return out
+
+    def _parse_json_batch(self, text: str) -> list[Parsed]:
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            self.prose.append(text.strip())
+            return []
+        if not isinstance(data, list):
+            self.prose.append(text.strip())
+            return []
+        out: list[Parsed] = []
+        for item in data:
+            cmd_line = json_action_to_line(item, elements=self.elements)
+            if cmd_line is None:
+                out.append(Rejected(raw=json.dumps(item, ensure_ascii=False), reason="invalid JSON action", index=self.count))
+                self.count += 1
+                continue
+            out.extend(self._parse_single_line(cmd_line))
+        return out
 
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
         if stripped.startswith("```"):
             self.in_fence = not self.in_fence
             rest = stripped.lstrip("`").strip()
-            # ```text  -> language tag, ignore; ```click 1 2``` -> command
+            # ```text / ```json -> language tag, ignore; ```click 1 2``` -> command
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
+            stripped = line.strip()
+        if self._json_buf is not None:
+            self._json_buf += "\n" + line
+            if stripped.endswith("]"):
+                try:
+                    json.loads(self._json_buf)
+                except json.JSONDecodeError:
+                    return []
+                raw = self._json_buf
+                self._json_buf = None
+                return self._parse_json_batch(raw)
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                self._json_buf = line
+                return []
+            if isinstance(parsed, list):
+                return self._parse_json_batch(stripped)
+            return []
+        return self._parse_single_line(line)
+
+    def _parse_single_line(self, line: str) -> list[Parsed]:
+        stripped = line.strip()
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
             p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
