@@ -265,7 +265,7 @@ class LiveAgent:
         busy_hold_s: float = 4.0,
         burst_s: float = 2.0,
         speak: bool = False,
-        gate_silence: bool = True,
+        gate_silence: bool = False,
     ):
         self.s = session
         self.backend = backend

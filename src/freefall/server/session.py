@@ -787,8 +787,10 @@ class Session:
                     await self.emit("error", code="audio_busy", message="Still transcribing, try again")
                     return
                 if not self.audio:
+                    log("audio.end: empty buffer")
                     await self.emit("error", code="audio_empty", message="No audio: hold the talk keys")
                     return
+                log(f"audio.end: {len(self.audio)} bytes")
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
@@ -848,6 +850,7 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
+                log(f"input.nack: scope={d.get('scope')} cmds={d.get('cmd_ids')}")
                 await self.stop()
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too

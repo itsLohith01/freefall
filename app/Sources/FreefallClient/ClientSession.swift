@@ -253,17 +253,17 @@ public final class ClientSession {
     /// Silence now (talk shortcut, Esc). Queued lines are dropped too.
     public func stopSpeaking() { speaker?.stop() }
 
-    /// True while queued/running actions or planning are active, or live voice is playing.
+    /// True while TTS/live voice is playing or the executor queue is running.
     public var isSpeakingOrActing: Bool {
-        voice.isPlaying || busy || inFlight != nil || !queue.isEmpty || planning
+        voice.isPlaying || busy || inFlight != nil || !queue.isEmpty
     }
 
     /// Barge-in when the user starts speaking in hands-free mode: silence TTS
-    /// and live voice, and interrupt pending UI actions or planning.
+    /// and live voice, and interrupt pending UI actions.
     public func bargeIn() {
         stopSpeaking()
         voice.flush()
-        if busy || inFlight != nil || !queue.isEmpty || planning {
+        if busy || inFlight != nil || !queue.isEmpty {
             halt(nack: .userInput)
         }
     }
