@@ -22,6 +22,8 @@
 
 Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
+> **Hands-free fork:** This fork adds local-VAD hands-free mode with barge-in, 2–5 FPS capture with zero idle JPEGs, a click-through status badge/target overlay, a 5s proceed-unless-cancelled countdown for hands-free high-risk actions, and JSON action-array batching with an AX fast path. See **[HANDS_FREE.md](HANDS_FREE.md)** for the full overview and local install guide.
+
 ## Install
 
 Version 0.3.0 (17 Dec 2026) ships for Mac, Windows and Linux. Mac: macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases/latest).
@@ -291,12 +293,14 @@ The on-device Canary model uses this setting for English (`en`), French (`fr`), 
 
 | Permission | Why |
 |---|---|
-| Screen Recording | frames for the model |
+| Screen Recording | frames for the model (active capture capped at 2–5 FPS, default 4; unchanged idle screens send timestamp-only heartbeats with no JPEG) |
 | Accessibility | pressing buttons, focusing fields and inserting text; posting input; noticing when you touch the mouse or keyboard |
-| Microphone | push to talk, open only while the talk shortcut (⌃Space by default) is held |
-| Input Monitoring | only if macOS refuses the listen-only input tap without it |
+| Microphone | push to talk while the talk shortcut (⌃Space by default) is held, or stays open while Hands-free is on (locally gated by EnergyVAD so silence is never sent; ⌃Space toggles mute/unmute) |
+| Input Monitoring | required for the listen-only input tap so physical input pauses Drive/hands-free and double-Esc stops immediately |
 
 If screen capture cannot start, the overlay says why. Check Screen Recording for Freefall under System Settings > Privacy & Security; after granting it, quit and reopen Freefall, since macOS applies the permission only to a new launch. In Private mode, select an app and keep its window visible on the current desktop, then reconnect. Private mode never falls back to sharing your whole display.
+
+**Hands-free mode.** Toggle **Hands-free** next to **Live** in the popover to keep the microphone open locally with EnergyVAD gating (silence sends no audio to the model) and barge-in cancellation on speech start. While Hands-free is on, the talk shortcut (⌃Space by default) toggles mute/unmute instead of hold-to-talk. High-risk confirmations use a **5-second** countdown that proceeds unless you say "stop", press Esc, or click Cancel; normal push-to-talk keeps the existing **10-second** deny-on-timeout default. Active capture is capped at **2–5 FPS** (default 4), and unchanged screens emit lightweight control heartbeats without JPEG payloads.
 
 **Four modes.** Pick one in the popover.
 

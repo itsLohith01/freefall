@@ -45,7 +45,9 @@ _LINUX_SHORTCUTS = """- Press win (the Super key) to open the app search, ctrl+l
 
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
-Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
+Reply with command lines ONLY (one command per line, no prose, no numbering, no markdown, no code fences), OR a single JSON array of action primitives executed in order as one batch until a high-risk step, pause, or barge-in:
+  [{{"action":"click","target":"Search"}}, {{"action":"type","text":"hello"}}, {{"action":"key","key":"return"}}, {{"action":"scroll","x":400,"y":300,"dx":0,"dy":240}}, {{"action":"move","x":120,"y":80}}]
+For click/type/move, prefer "target" (or #N from the element table) so Freefall resolves the element's AX frame first; vision x/y coordinates are used only when the tree has no match.
 
 Commands (coordinates are pixels in the attached screenshot, origin top-left):
 move X Y

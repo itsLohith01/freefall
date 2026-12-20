@@ -244,6 +244,10 @@ final class FirstClickHostingView<V: View>: NSHostingView<V> {
 /// windows are the drawing layer.
 public final class DrawOverlayController {
     public let store: DrawingStore
+    /// Status badge label for the current session state (single shared mapping).
+    public static func statusLabel(for state: BuddyState) -> String? {
+        BuddyModel.StatusBadge.from(state)?.rawValue
+    }
     var panels: [DrawPanel] = []
     var displays: [DisplayGeometry] = []
     var lastTrack: Double = 0

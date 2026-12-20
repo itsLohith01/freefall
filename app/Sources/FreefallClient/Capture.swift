@@ -33,11 +33,41 @@ public struct CapturedFrame: Sendable {
     }
 }
 
+public struct FrameHeartbeat: Equatable, Sendable {
+    public var seq: UInt32
+    public var ts: Double
+    public var width: Int
+    public var height: Int
+    public var display: DisplayGeometry
+    public var cropped = false
+    public var captured: Double?
+
+    public var meta: FrameMeta {
+        FrameMeta(seq: seq, width: width, height: height, display: display.id, scale: display.scale,
+                  changedRect: [], region: cropped ? [display.x, display.y, display.widthPt, display.heightPt] : nil,
+                  captured: captured.map { min($0, ts) })
+    }
+}
+
 public struct CaptureOptions: Sendable {
+    public static let minActiveFPS: Double = 2
+    public static let maxActiveFPS: Double = 5
+    public static func clampActiveFPS(_ fps: Double) -> Double {
+        min(maxActiveFPS, max(minActiveFPS, fps))
+    }
+
     public var maxFPS: Double = 4
+    /// Clamped active capture rate (2–5 FPS, default 4).
+    public var activeFPS: Double = 4 {
+        didSet {
+            let clamped = Self.clampActiveFPS(activeFPS)
+            if clamped != activeFPS { activeFPS = clamped }
+        }
+    }
+    public var effectiveFPS: Double { Self.clampActiveFPS(activeFPS) }
     public var maxEdge: Int = 1280
     public var jpegQuality: Double = 0.7
-    /// Send at least one frame this often even when nothing changed (s).
+    /// Send an unchanged control heartbeat this often when nothing changed (s).
     public var heartbeat: Double = 1.0
     /// Let the model see Freefall's own windows (overlay, popover).
     public var includeOwnWindows = false
@@ -68,6 +98,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     let clock: SessionClock
     let onFrame: (CapturedFrame) -> Void
     public var onError: ((String) -> Void)?
+    /// Fired for unchanged heartbeat ticks (timestamp/seq only, no JPEG payload).
+    public var onUnchanged: ((FrameHeartbeat) -> Void)?
     /// Diagnostics (target window changes, region switches), logged only,
     /// never sent to the brain.
     public var onLog: ((String) -> Void)?
@@ -80,6 +112,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var display: DisplayGeometry
     public private(set) var framesSeen = 0
     public private(set) var framesSent = 0
+    public private(set) var unchangedSent = 0
 
     public init(options: CaptureOptions, clock: SessionClock, onFrame: @escaping (CapturedFrame) -> Void) {
         self.options = options
@@ -209,7 +242,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if area != full {
             cfg.sourceRect = CGRect(x: area.x - full.x, y: area.y - full.y, width: area.widthPt, height: area.heightPt)
         }
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, options.maxFPS.rounded())))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, options.effectiveFPS.rounded())))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = true
         cfg.queueDepth = 3
@@ -601,15 +634,31 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         CVPixelBufferUnlockBaseAddress(pb, .readOnly)
         guard let grid else { return }
         let changed = gate.feed(grid, width: w, height: h)
-        if changed != nil || clock.now() - lastSent >= options.heartbeat {
-            // An empty rect marks a heartbeat: same picture, nothing to re-check.
-            emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured)
+        if let changed {
+            emit(pb, width: w, height: h, changed: changed, area: area, captured: captured)
+        } else if clock.now() - lastSent >= options.heartbeat {
+            // Unchanged grid: send a lightweight control heartbeat (no JPEG).
+            sendUnchanged(width: w, height: h, area: area, captured: captured)
         }
     }
 
     func heartbeatIfDue(_ pb: CVPixelBuffer, area: DisplayGeometry, captured: Double? = nil) {
         guard clock.now() - lastSent >= options.heartbeat else { return }
-        emit(pb, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), changed: [], area: area, captured: captured)
+        if gate.last == nil {
+            emit(pb, width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), changed: [], area: area, captured: captured)
+        } else {
+            sendUnchanged(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb), area: area, captured: captured)
+        }
+    }
+
+    func sendUnchanged(width: Int, height: Int, area: DisplayGeometry, captured: Double? = nil) {
+        guard !stopped else { return }
+        seq &+= 1
+        let ts = clock.now()
+        lastSent = ts
+        unchangedSent += 1
+        onUnchanged?(FrameHeartbeat(seq: seq, ts: ts, width: width, height: height, display: area,
+                                    cropped: area != fullDisplay, captured: captured))
     }
 
     func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil) {

@@ -203,6 +203,7 @@ public final class VoicePlayer {
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
     var started = false
     public var onLevel: ((Double) -> Void)?
+    public var isPlaying: Bool { started && node.isPlaying }
 
     public init() {}
 

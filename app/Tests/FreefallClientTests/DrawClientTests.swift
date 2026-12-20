@@ -77,6 +77,24 @@ import Testing
         #expect(s.overlay?.drawing.store.items.count == 1)
     }
 
+    @Test func statusBadgeMapsFourLabelsAndTargetRingDrawsAXBox() {
+        #expect(DrawOverlayController.statusLabel(for: .listening) == "Listening")
+        #expect(DrawOverlayController.statusLabel(for: .thinking) == "Thinking")
+        #expect(DrawOverlayController.statusLabel(for: .working) == "Acting")
+        #expect(DrawOverlayController.statusLabel(for: .paused) == "Paused")
+        #expect(DrawOverlayController.statusLabel(for: .waiting) == "Paused")
+        #expect(DrawOverlayController.statusLabel(for: .idle) == nil)
+        #expect(DrawOverlayController.statusLabel(for: .done) == nil)
+        #expect(DrawOverlayController.statusLabel(for: .error) == nil)
+
+        let model = BuddyModel()
+        let box = CGRect(x: 100, y: 200, width: 80, height: 30)
+        model.showTargetRing(at: CGPoint(x: 140, y: 215), axBox: box)
+        #expect(model.ink.count == 2)
+        #expect(model.ink[0].shape == "rect" && model.ink[0].rect == box)
+        #expect(model.ink[1].shape == "circle")
+    }
+
     @Test func limitsOnScreen() async {
         let (s, done, _) = session()
         await run(s, done, (0...DrawLimits.maxKept).map { "box 10 10 20 20 @k\($0) keep" })

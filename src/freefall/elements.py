@@ -103,6 +103,34 @@ class ElementTable:
     def fits(self, width: int, height: int) -> bool:
         return (self.width, self.height) == (width, height)
 
+    def resolve_name(self, query: str) -> tuple[int, dict] | None:
+        """Resolve a named element to `(n, element)` with its frame, preferring
+        exact case-insensitive matches over substring matches."""
+        needle = " ".join(str(query).casefold().split())
+        if not needle:
+            return None
+        partial: tuple[int, dict] | None = None
+        for n, el in self.elements.items():
+            if el.get("enabled") is False:
+                continue
+            names = [
+                " ".join(str(el[k]).casefold().split())
+                for k in ("title", "label", "placeholder", "id")
+                if el.get(k)
+            ]
+            if any(name == needle for name in names):
+                return (n, el)
+            if partial is None and any(needle in name for name in names):
+                partial = (n, el)
+        return partial
+
+    def frame_center(self, n: int) -> tuple[int, int] | None:
+        """Center `(x, y)` in frame pixels of element `n`, or None."""
+        el = self.elements.get(n)
+        if not el:
+            return None
+        return (el["x"] + el["w"] // 2, el["y"] + el["h"] // 2)
+
     def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS) -> list[str]:
         """Compact prompt lines: `#2 button "Search" @734,144`.
 

@@ -337,6 +337,18 @@ final class AppState: ObservableObject {
     @Published var listening = false
     @Published var live = false
     @Published var liveDetail: String?
+    /// Hands-free: keep the mic open locally, gate audio with EnergyVAD, and
+    /// turn the talk shortcut into mute/unmute.
+    @Published var handsFree: Bool {
+        didSet {
+            defaults.set(handsFree, forKey: "handsFree")
+            session?.handsFree = handsFree
+        }
+    }
+    /// While hands-free is on, toggled by the talk shortcut (default ⌃Space).
+    @Published var micMuted = false
+    private var handsFreeVAD = EnergyVAD(sampleRate: 24_000)
+    private let handsFreeVADLock = NSLock()
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
         didSet {
@@ -508,6 +520,7 @@ final class AppState: ObservableObject {
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
+        handsFree = d.bool(forKey: "handsFree")
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = d.bool(forKey: "voiceLocal")
@@ -934,6 +947,7 @@ final class AppState: ObservableObject {
             cfg = Self.withoutCapture(cfg, drawOnScreen: !quietSessions)
         }
         let s = ClientSession(config: cfg, overlay: overlay)
+        s.handsFree = handsFree
         wire(s)
         status = .connecting
         session = s
@@ -1200,7 +1214,7 @@ final class AppState: ObservableObject {
         mic.onLevel = { [weak self] lv in
             DispatchQueue.main.async {
                 guard let self, self.audioGeneration == gen else { return }
-                self.overlay.model.setMicLevel(lv)
+                self.overlay.model.setMicLevel(self.handsFree && self.micMuted ? 0 : lv)
             }
         }
         mic.onChunk = { [weak self] c in
@@ -1210,9 +1224,46 @@ final class AppState: ObservableObject {
             self.audioWatchLock.unlock()
             guard current == gen else { return }
             if requiresLive && !self.live { return }
+            self.noteAudio(gen, at: self.audioClock())
+            if self.handsFree && !self.listening {
+                guard !self.micMuted else { return }
+                self.handsFreeVADLock.lock()
+                let events = self.handsFreeVAD.feed(c)
+                self.handsFreeVADLock.unlock()
+                guard !events.isEmpty else { return }
+                for ev in events {
+                    switch ev {
+                    case .start(let preRoll):
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            self.session?.bargeIn()
+                            if !self.live {
+                                self.session?.resumeInput()
+                                self.session?.beginTalk()
+                                self.overlay.model.set(state: .listening)
+                            }
+                        }
+                        self.audioSeq &+= 1
+                        self.session?.sendAudio(preRoll, seq: self.audioSeq)
+                    case .speech(let data):
+                        self.audioSeq &+= 1
+                        self.session?.sendAudio(data, seq: self.audioSeq)
+                    case .end:
+                        if !self.live {
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self else { return }
+                                self.session?.endAudio()
+                                if self.overlay.model.state == .listening {
+                                    self.overlay.model.set(state: .thinking)
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
             self.audioSeq &+= 1
             self.session?.sendAudio(c, seq: self.audioSeq)
-            self.noteAudio(gen, at: self.audioClock())
         }
         stopAudioWatch?()
         stopAudioWatch = startAudioWatch { [weak self] in self?.checkMicrophoneAudio() }
@@ -1252,7 +1303,7 @@ final class AppState: ObservableObject {
     private func clearAudioWarning() {
         guard audioWarningShowing else { return }
         audioWarningShowing = false
-        if listening || live, pillShowsMicState {
+        if listening || live || handsFree, pillShowsMicState {
             overlay.model.set(state: .listening)
         }
     }
@@ -1269,7 +1320,7 @@ final class AppState: ObservableObject {
     /// without PCM stops: Live ends, push to talk stops listening. Quiet
     /// audio still delivers PCM, so it stays healthy.
     func checkMicrophoneAudio() {
-        guard listening || live else { return }
+        guard listening || live || handsFree else { return }
         let now = audioClock()
         audioWatchLock.lock()
         let stalled = audioWatch.check(now: now)
@@ -1337,8 +1388,88 @@ final class AppState: ObservableObject {
         mic.stop()
         endAudioCapture()
         if notify { session?.stopLive() }
-        overlay.model.setMicLevel(0)
-        overlay.model.set(state: .idle)
+        if !handsFree {
+            overlay.model.setMicLevel(0)
+            overlay.model.set(state: .idle)
+        }
+    }
+
+    // MARK: - Hands-free
+
+    /// Toggle hands-free listening (local EnergyVAD gating + barge-in).
+    func setHandsFree(_ on: Bool) {
+        if on == handsFree { return }
+        if !on {
+            handsFree = false
+            micMuted = false
+            let wasActive = resetHandsFreeVAD()
+            if wasActive && !live { session?.endAudio() }
+            if !live && !listening {
+                mic.stop()
+                endAudioCapture()
+                overlay.model.setMicLevel(0)
+                if overlay.model.state == .listening { overlay.model.set(state: .idle) }
+            }
+            return
+        }
+        guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
+        if let problem = checkReadiness(for: .spoken) {
+            notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
+            return
+        }
+        if listening { stopListening() }
+        if session == nil || status != .connected { connect() }
+        _ = resetHandsFreeVAD()
+        micMuted = false
+        if !live {
+            mic.deviceID = chosenMicrophone
+            beginAudioCapture(requiresLive: false)
+            do { try mic.start() } catch {
+                endAudioCapture()
+                overlay.model.showError("Microphone unavailable")
+                return
+            }
+        }
+        handsFree = true
+        overlay.model.set(state: .listening)
+    }
+
+    /// Toggle mute while hands-free is active.
+    func toggleMute() {
+        guard handsFree else { return }
+        micMuted.toggle()
+        if micMuted {
+            let wasActive = resetHandsFreeVAD()
+            if wasActive && !live { session?.endAudio() }
+            overlay.model.setMicLevel(0)
+            if overlay.model.state == .listening { overlay.model.set(state: .idle) }
+        } else if overlay.model.state == .idle {
+            overlay.model.set(state: .listening)
+        }
+    }
+
+    /// Talk shortcut key-down: mute/unmute when hands-free is on, hold-to-talk otherwise.
+    func talkKeyDown() {
+        if handsFree {
+            toggleMute()
+        } else {
+            startListening()
+        }
+    }
+
+    /// Talk shortcut key-up: ignored when hands-free is on, ends hold-to-talk otherwise.
+    func talkKeyUp() {
+        if !handsFree {
+            stopListening()
+        }
+    }
+
+    private func resetHandsFreeVAD() -> Bool {
+        handsFreeVADLock.lock()
+        let wasActive = handsFreeVAD.isActive
+        handsFreeVAD.reset()
+        handsFreeVADLock.unlock()
+        return wasActive
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.

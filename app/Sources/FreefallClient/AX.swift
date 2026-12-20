@@ -85,6 +85,32 @@ public struct AXNode: CustomStringConvertible {
         return CGRect(origin: point, size: size)
     }
 
+    /// Resolve a named element in the AX tree to its node and Quartz global frame.
+    /// Exact case-insensitive match on title, description, or identifier wins over
+    /// substring matches; disabled or zero-sized elements are skipped.
+    public func findElement(named query: String, maxNodes: Int = 2000) -> (node: AXNode, frame: CGRect)? {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return nil }
+        var partial: (AXNode, CGRect)?
+        var seen = 0
+        var stack = allWindows
+        if stack.isEmpty { stack = children }
+        while let node = stack.popLast(), seen < maxNodes {
+            seen += 1
+            if node.enabled, let f = node.frame, !f.isNull, f.width > 0, f.height > 0 {
+                let candidates = [node.title, node.label, node.identifier]
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty }
+                if candidates.contains(needle) { return (node, f) }
+                if partial == nil, candidates.contains(where: { $0.contains(needle) }) {
+                    partial = (node, f)
+                }
+            }
+            stack.append(contentsOf: node.children)
+        }
+        return partial
+    }
+
     public var actions: [String] {
         var names: CFArray?
         guard AXUIElementCopyActionNames(element, &names) == .success, let arr = names as? [String] else { return [] }
