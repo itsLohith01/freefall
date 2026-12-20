@@ -27,6 +27,7 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
+from ..audio.vad import EnergyVAD
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
@@ -264,6 +265,7 @@ class LiveAgent:
         busy_hold_s: float = 4.0,
         burst_s: float = 2.0,
         speak: bool = False,
+        gate_silence: bool = False,
     ):
         self.s = session
         self.backend = backend
@@ -313,6 +315,8 @@ class LiveAgent:
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
+        self.gate_silence = gate_silence
+        self.vad = EnergyVAD(rate=24_000)
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
@@ -359,9 +363,26 @@ class LiveAgent:
             if pcm is None:
                 return
             self.metrics.audio_s += len(pcm) / 2 / 24000
-            if voiced(pcm):
+            if not self.gate_silence:
+                if voiced(pcm):
+                    self.last_voice_t = self.s.clock.now()
+                await self.backend.send_audio(pcm, 24000)
+                continue
+            was_active = self.vad._active
+            events = self.vad.feed(pcm, emit_speech=False)
+            started = any(ev.kind == "start" for ev in events)
+            ended = next((ev for ev in events if ev.kind == "end"), None)
+            if started:
                 self.last_voice_t = self.s.clock.now()
-            await self.backend.send_audio(pcm, 24000)
+                await self._barge_in()
+                chunk = (ended.pcm if ended is not None else self.vad.utterance()) or pcm
+                await self.backend.send_audio(chunk, 24000)
+            elif was_active:
+                if voiced(pcm):
+                    self.last_voice_t = self.s.clock.now()
+                await self.backend.send_audio(pcm, 24000)
+            if ended is not None and hasattr(self.backend, "send_audio_end"):
+                await self.backend.send_audio_end()
 
     def frame_gap(self) -> float:
         """Seconds between frames right now (see __init__)."""
